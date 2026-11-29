@@ -2,6 +2,11 @@
 
 import socket
 import threading
+from functools import partial
+
+from operation_log import LOG_FILE, operation_log
+from protocol import process_line, send
+from state import DATA_FILE, load_state
 
 # Xinyi: server connections and message framing
 # AI assistance: OpenAI Codex helped implement.
@@ -58,12 +63,15 @@ def serve(state, process_line, send, address=ADDR):
                     worker.join()
 
 
-def main():
-    from protocol import process_line, send
-    from state import load_state
-
-    state = load_state()   # shared by all connections
-    serve(state, process_line, send)
+def main(*, data_path=DATA_FILE, log_path=LOG_FILE, address=ADDR):
+    state = load_state(data_path)
+    with operation_log(log_path) as record_event:
+        dispatch = partial(process_line, record_event=record_event)
+        try:
+            serve(state, dispatch, send, address=address)
+        except KeyboardInterrupt:
+            # serve() has joined the connection workers before the logger drains.
+            pass
 
 
 if __name__ == "__main__":
