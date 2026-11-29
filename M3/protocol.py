@@ -45,8 +45,8 @@ def _error(message):
     return {"ok": False, "error": message}
 
 
-def process_line(line, state):
-    """Validate a framed request and use the server's current booking state."""
+def process_line(line, state, record_event=None):
+    """Dispatch a request and optionally publish a committed write event."""
     # Only the server dispatches domain operations. The client uses the codecs.
     from models import BookingError, InvalidDateError, SaveFileError
 
@@ -74,13 +74,20 @@ def process_line(line, state):
                     raise InvalidDateError(f"invalid date string: {value!r}")
 
         if operation == "availability":
-            return {"ok": True, "remaining": state.service.availability(**arguments)}
+            return {"ok": True, "remaining": state.availability(**arguments)}
         if operation == "book":
-            return {"ok": True, "booking_id": state.book(**arguments)}
-        state.cancel(**arguments)
-        return {"ok": True}
+            booking_id = state.book(**arguments)
+            reply = {"ok": True, "booking_id": booking_id}
+        else:
+            booking_id = arguments["booking_id"]
+            state.cancel(booking_id)
+            reply = {"ok": True}
     except SaveFileError:
         return _error("save failed")
     except BookingError as error:
         return _error(str(error))
 
+    # The state method has saved, published, and released the state lock.
+    if record_event is not None:
+        record_event((operation, booking_id))
+    return reply
