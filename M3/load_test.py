@@ -1,261 +1,279 @@
-"""Test concurrent booking and cancellation against the real M3 server."""
+"""Run PetStay's M3 concurrency and correctness checks."""
 
+import json
+import sys
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
-import json
+from datetime import date, timedelta
 from pathlib import Path
-import socket
-import subprocess
-import sys
-import tempfile
-import threading
-import time
+from tempfile import TemporaryDirectory
+from threading import Barrier, BrokenBarrierError
+
+from client import exchange
+from demo_operation_log import _running_server
 
 
 CLIENT_COUNT = 20
+ROUNDS = 3
 CHECK_IN = "2026-12-01"
+SECOND_NIGHT = "2026-12-02"
 CHECK_OUT = "2026-12-03"
-NIGHTS = ("2026-12-01", "2026-12-02")
-HOST = "127.0.0.1"
-TIMEOUT = 10
-M3_DIR = Path(__file__).resolve().parent
+NIGHTS = (CHECK_IN, SECOND_NIGHT)
+CAPACITIES = {"cat": 2, "dog": 1}
 
 
-def require(condition, message):
-    if not condition:
-        raise AssertionError(message)
-
-
-def exchange(address, request, start_barrier=None):
-    """Send one JSON Lines request and decode the server's reply."""
-    with socket.create_connection(address, timeout=TIMEOUT) as connection:
-        if start_barrier is not None:
-            start_barrier.wait(timeout=TIMEOUT)
-
-        message = json.dumps(request).encode("utf-8") + b"\n"
-        connection.sendall(message)
-
-        with connection.makefile("rb") as reader:
-            line = reader.readline()
-
-    if not line:
-        raise ConnectionError("Server closed the connection without a reply")
-
-    reply = json.loads(line)
-    if not isinstance(reply, dict) or type(reply.get("ok")) is not bool:
-        raise ValueError(f"Invalid server reply: {reply!r}")
-    return reply
+def check(label, actual, expected):
+    if actual != expected:
+        raise AssertionError(f"{label}: expected {expected!r}, got {actual!r}")
 
 
 def availability(address, pet_type):
     reply = exchange(
-        address,
         {
             "op": "availability",
             "pet_type": pet_type,
             "check_in": CHECK_IN,
             "check_out": CHECK_OUT,
         },
+        address=address,
     )
-    require(reply["ok"], f"Availability query failed: {reply}")
+    check(f"{pet_type} availability reply", reply["ok"], True)
     return reply["remaining"]
 
 
-@contextmanager
-def running_server(data_path, log_path):
-    """Launch the existing server with isolated test files."""
-    with socket.socket() as port_socket:
-        port_socket.bind((HOST, 0))
-        port = port_socket.getsockname()[1]
-
-    address = (HOST, port)
-    startup_code = (
-        "import sys; import server; "
-        "server.main(data_path=sys.argv[1], log_path=sys.argv[2], "
-        "address=('127.0.0.1', int(sys.argv[3])))"
-    )
-
-    with (data_path.parent / "server-output.txt").open("w+") as output:
-        process = subprocess.Popen(
-            [
-                sys.executable,
-                "-u",
-                "-c",
-                startup_code,
-                str(data_path),
-                str(log_path),
-                str(port),
-            ],
-            cwd=str(M3_DIR),
-            stdout=output,
-            stderr=subprocess.STDOUT,
-        )
-
-        try:
-            deadline = time.monotonic() + TIMEOUT
-            while time.monotonic() < deadline and process.poll() is None:
-                try:
-                    availability(address, "dog")
-                except ConnectionRefusedError:
-                    time.sleep(0.05)
-                else:
-                    break
-            else:
-                output.seek(0)
-                raise RuntimeError(f"Server did not start:\n{output.read()}")
-
-            yield address
-        finally:
-            if process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=TIMEOUT)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
-
-
-def book_request(client_number):
+def book_request(pet_id, check_in=CHECK_IN, pet_type="dog"):
     return {
         "op": "book",
-        "owner_id": f"owner-{client_number}",
-        "pet_id": f"dog-{client_number}",
-        "pet_name": f"Dog {client_number}",
-        "pet_type": "dog",
-        "check_in": CHECK_IN,
+        "owner_id": f"owner-{pet_id}",
+        "pet_id": pet_id,
+        "pet_name": f"Pet {pet_id}",
+        "pet_type": pet_type,
+        "check_in": check_in,
         "check_out": CHECK_OUT,
     }
 
 
-def run_concurrently(address, requests):
-    barrier = threading.Barrier(len(requests))
+def concurrent_requests(address, requests):
+    start_barrier = Barrier(len(requests))
 
     def send(request):
         try:
-            return exchange(address, request, barrier)
-        except (OSError, ValueError, threading.BrokenBarrierError) as error:
+            return exchange(
+                request,
+                address=address,
+                start_barrier=start_barrier,
+            )
+        except (OSError, ValueError, BrokenBarrierError) as error:
+            start_barrier.abort()
             return {"ok": False, "client_error": repr(error)}
 
-    with ThreadPoolExecutor(max_workers=len(requests)) as executor:
-        return list(executor.map(send, requests))
+    with ThreadPoolExecutor(max_workers=len(requests)) as workers:
+        return list(workers.map(send, requests))
 
 
-def check_replies(label, replies, expected_rejection):
-    counts = Counter()
-    successful = []
-    unexpected = []
-
-    for reply in replies:
-        if reply["ok"]:
-            counts["success"] += 1
-            successful.append(reply)
-            continue
-
-        message = str(reply.get("error", "")).lower()
-        if "client_error" not in reply and expected_rejection in message:
-            counts["expected_rejection"] += 1
-        else:
-            counts["unexpected_error"] += 1
-            unexpected.append(reply)
+def check_race(label, replies, rejection_message):
+    expected_rejection = {"ok": False, "error": rejection_message}
+    successes = [reply for reply in replies if reply["ok"]]
+    rejected = [reply for reply in replies if reply == expected_rejection]
+    unexpected = [
+        reply for reply in replies
+        if not reply["ok"] and reply != expected_rejection
+    ]
 
     print(
-        f"  {label}: success={counts['success']}, "
-        f"expected rejection={counts['expected_rejection']}, "
-        f"unexpected error={counts['unexpected_error']}"
+        f"  {label}: success={len(successes)}, "
+        f"expected rejection={len(rejected)}, "
+        f"unexpected error={len(unexpected)}"
     )
-    require(
-        counts["success"] == 1
-        and counts["expected_rejection"] == CLIENT_COUNT - 1
-        and counts["unexpected_error"] == 0,
-        f"{label}: unexpected results. Error replies: {unexpected}",
+    if unexpected:
+        print(f"    Unexpected replies: {unexpected}")
+
+    check(
+        f"{label} counts",
+        (len(successes), len(rejected), len(unexpected)),
+        (1, CLIENT_COUNT - 1, 0),
     )
-    return successful[0]
+    return successes[0]
 
 
-def saved_reservations(data_path):
-    with data_path.open(encoding="utf-8") as source:
-        saved = json.load(source)
+def check_state(address, data_path, expected_active_ids, expected_dog_spaces):
+    """Compare saved reservations, saved occupancy, and TCP availability."""
+    saved = json.loads(data_path.read_text(encoding="utf-8"))
+    records = saved["reservations"]
+    by_id = {record["booking_id"]: record for record in records}
+    check("Unique saved booking IDs", len(by_id), len(records))
 
-    reservations = saved["reservations"]
-    if isinstance(reservations, dict):
-        return reservations
-    return {record["booking_id"]: record for record in reservations}
-
-
-def check_availability(address, dog_spaces):
-    dog = availability(address, "dog")
-    cat = availability(address, "cat")
-    require(
-        dog == dict.fromkeys(NIGHTS, dog_spaces),
-        f"Wrong dog availability: {dog}",
+    active = [record for record in records if record["status"] == "active"]
+    check(
+        "Active booking IDs in save",
+        {record["booking_id"] for record in active},
+        expected_active_ids,
     )
-    require(cat == dict.fromkeys(NIGHTS, 2), f"Wrong cat availability: {cat}")
-    print(f"  Availability: dog={dog}, cat={cat}")
+
+    # Count each active reservation from check-in through the night
+    # before check-out, independently of the saved occupancy table.
+    occupied = Counter()
+    for record in active:
+        night = date.fromisoformat(record["check_in"])
+        check_out = date.fromisoformat(record["check_out"])
+        while night < check_out:
+            occupied[record["pet_type"], night.isoformat()] += 1
+            night += timedelta(days=1)
+
+    areas = saved["areas"]
+    check("Saved area types", Counter(area["kind"] for area in areas),
+          Counter({"cat": 1, "dog": 1}))
+
+    for area in areas:
+        pet_type = area["kind"]
+        capacity = area["capacity"]
+        check(f"{pet_type} capacity", capacity, CAPACITIES[pet_type])
+        occupancy = area["occupancy"]
+
+        # Include every night in the save and every night in an active stay.
+        saved_and_active_nights = set(occupancy) | {
+            night for kind, night in occupied if kind == pet_type
+        }
+        for night in sorted(saved_and_active_nights):
+            actual = occupancy.get(night, 0)
+            check(f"{pet_type} {night} occupancy in range",
+                  0 <= actual <= capacity, True)
+            check(f"{pet_type} {night} occupancy",
+                  actual, occupied[pet_type, night])
+
+        remaining = availability(address, pet_type)
+        check(
+            f"{pet_type} TCP availability matches saved occupancy",
+            remaining,
+            {night: capacity - occupancy.get(night, 0) for night in NIGHTS},
+        )
+        expected = (
+            expected_dog_spaces if pet_type == "dog"
+            else dict.fromkeys(NIGHTS, CAPACITIES["cat"])
+        )
+        check(f"{pet_type} nightly availability", remaining, expected)
+        print(f"    {pet_type}: remaining={remaining}")
+
+    return by_id
 
 
-def run_round():
-    with tempfile.TemporaryDirectory(prefix="petstay-load-") as directory:
-        test_dir = Path(directory)
-        data_path = test_dir / "reservations.json"
-        log_path = test_dir / "operations.jsonl"
+def run_round(folder):
+    data_path = folder / "petstay_data.json"
+    log_path = folder / "petstay_operations.jsonl"
+    dog_open = dict.fromkeys(NIGHTS, 1)
+    dog_full = dict.fromkeys(NIGHTS, 0)
+    second_night_full = {CHECK_IN: 1, SECOND_NIGHT: 0}
 
-        with running_server(data_path, log_path) as address:
-            check_availability(address, dog_spaces=1)
+    with _running_server(data_path, log_path) as address:
+        # This check includes a real TCP query before the race starts.
+        print("  Fresh server")
+        check_state(address, data_path, set(), dog_open)
 
-            requests = [book_request(number) for number in range(CLIENT_COUNT)]
-            reply = check_replies(
-                "Concurrent booking",
-                run_concurrently(address, requests),
-                expected_rejection="full",
+        requests = [book_request(f"race-{i}") for i in range(CLIENT_COUNT)]
+        winner = check_race(
+            "Concurrent booking",
+            concurrent_requests(address, requests),
+            f"dog area has no place left on {CHECK_IN}",
+        )
+        winner_id = winner["booking_id"]
+        check_state(address, data_path, {winner_id}, dog_full)
+        print(f"    Successful booking ID matches the save: {winner_id}")
+
+        cancel = {"op": "cancel", "booking_id": winner_id}
+        check_race(
+            "Concurrent cancellation",
+            concurrent_requests(address, [cancel] * CLIENT_COUNT),
+            f"reservation {winner_id!r} has already been cancelled",
+        )
+        saved = check_state(address, data_path, set(), dog_open)
+        check("Winning reservation status", saved[winner_id]["status"], "cancelled")
+
+        # Book only the second night. A request for both nights must
+        # fail without taking the first night's remaining place.
+        print("  Multi-night all-or-nothing booking")
+        blocker = exchange(
+            book_request("second-night", check_in=SECOND_NIGHT),
+            address=address,
+        )
+        check("Second-night booking succeeds", blocker["ok"], True)
+        blocker_id = blocker["booking_id"]
+        check_state(address, data_path, {blocker_id}, second_night_full)
+
+        before_rejection = data_path.read_bytes()
+        rejected = exchange(book_request("both-nights"), address=address)
+        check(
+            "Two-night booking rejected on the second night",
+            rejected,
+            {"ok": False, "error": f"dog area has no place left on {SECOND_NIGHT}"},
+        )
+        check("Rejected booking leaves the save unchanged",
+              data_path.read_bytes(), before_rejection)
+        check_state(address, data_path, {blocker_id}, second_night_full)
+
+    # The existing server helper stops the first process. The next
+    # process starts on a new port and loads the same reservation file.
+    print("  Restart with the same save")
+    with _running_server(data_path, log_path) as address:
+        check_state(address, data_path, {blocker_id}, second_night_full)
+
+        print("  Save failure and rollback")
+        before_failure = data_path.read_bytes()
+        staged_save = data_path.with_name(data_path.name + ".tmp")
+
+        # Reuse the failure setup from demo_operation_log.py. A directory
+        # here makes the real save fail when it tries to open its temp file.
+        staged_save.mkdir()
+        try:
+            failed_cancel = exchange(
+                {"op": "cancel", "booking_id": blocker_id},
+                address=address,
             )
-            booking_id = reply["booking_id"]
+            check("Cancellation reports save failure",
+                  failed_cancel, {"ok": False, "error": "save failed"})
+            check("Failed cancellation preserves the save",
+                  data_path.read_bytes(), before_failure)
+            check_state(address, data_path, {blocker_id}, second_night_full)
 
-            records = saved_reservations(data_path)
-            active_ids = {
-                record_id
-                for record_id, record in records.items()
-                if record["status"] == "active"
-            }
-            require(
-                active_ids == {booking_id},
-                f"Successful ID {booking_id} does not match saved IDs {active_ids}",
+            failed_book = exchange(
+                book_request("failed-cat-booking", pet_type="cat"),
+                address=address,
             )
-            print(f"  Saved active booking matches TCP reply: {booking_id}")
-            check_availability(address, dog_spaces=0)
+            check("Booking reports save failure",
+                  failed_book, {"ok": False, "error": "save failed"})
+            check("Failed booking preserves the save",
+                  data_path.read_bytes(), before_failure)
+            check_state(address, data_path, {blocker_id}, second_night_full)
+        finally:
+            staged_save.rmdir()
 
-            requests = [
-                {"op": "cancel", "booking_id": booking_id}
-                for _ in range(CLIENT_COUNT)
-            ]
-            check_replies(
-                "Concurrent cancellation",
-                run_concurrently(address, requests),
-                expected_rejection="already cancelled",
-            )
-
-            records = saved_reservations(data_path)
-            require(
-                records[booking_id]["status"] == "cancelled",
-                f"Booking {booking_id} was not saved as cancelled",
-            )
-            require(
-                all(record["status"] != "active" for record in records.values()),
-                "An active reservation remained after cancellation",
-            )
-            check_availability(address, dog_spaces=1)
+        # Retrying the same cancellation also proves the server kept
+        # the reservation active in memory after the failed save.
+        retry = exchange(
+            {"op": "cancel", "booking_id": blocker_id},
+            address=address,
+        )
+        check("Cancellation succeeds after the save path is restored",
+              retry, {"ok": True})
+        saved = check_state(address, data_path, set(), dog_open)
+        check("Retried reservation status", saved[blocker_id]["status"], "cancelled")
 
 
 def main():
-    for round_number in range(1, 4):
-        print(f"Round {round_number}/3")
+    failures = 0
+    for number in range(1, ROUNDS + 1):
+        print(f"Round {number}/{ROUNDS}", flush=True)
         try:
-            run_round()
-        except (AssertionError, KeyError, OSError, RuntimeError, ValueError) as error:
-            print(f"  FAIL: {error}", file=sys.stderr)
-            return 1
-        print("  PASS\n")
-    return 0
+            with TemporaryDirectory(prefix="petstay-load-") as folder:
+                run_round(Path(folder))
+        except (AssertionError, KeyError, OSError, RuntimeError,
+                ValueError, TypeError) as error:
+            failures += 1
+            print(f"  FAIL: {error}", flush=True)
+        else:
+            print("  PASS", flush=True)
+
+    print(f"Summary: {ROUNDS - failures}/{ROUNDS} rounds passed")
+    return 1 if failures else 0
 
 
 if __name__ == "__main__":
