@@ -1,8 +1,7 @@
 """Anita's M3 checks: one lock keeps the shared state correct under threads.
 
-Run from the M3 folder:  python3 -B demo_state.py
 Each round uses a new temporary folder, so M3/petstay_data.json is never touched.
-The TCP load test (Yizhen) checks the same rules through the real server.
+The TCP load test checks the same rules through the real server.
 """
 
 import json
@@ -24,7 +23,7 @@ from models import (
 from state import DATA_FILE, load_state
 
 # Anita: lock, save and restart checks
-# AI assistance: Claude helped implement and verify.
+# AI assistance: Claude assists for documentation.
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEC_1, DEC_2, DEC_3 = "2026-12-01", "2026-12-02", "2026-12-03"
