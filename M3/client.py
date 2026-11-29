@@ -38,11 +38,13 @@ def parse_request():
     return vars(parser.parse_args())
 
 
-def exchange(request):
+def exchange(request, *, address=SERVER_ADDRESS, start_barrier=None):
     """Send one UTF-8 JSON line and read one complete reply."""
     message = encode_message(request)
 
-    with socket.create_connection(SERVER_ADDRESS, timeout=TIMEOUT) as conn:
+    with socket.create_connection(address, timeout=TIMEOUT) as conn:
+        if start_barrier is not None:
+            start_barrier.wait(timeout=TIMEOUT)
         conn.sendall(message)
         with conn.makefile("rb") as replies:
             line = replies.readline()
