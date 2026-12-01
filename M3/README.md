@@ -91,6 +91,16 @@ Summary: 3/3 rounds passed
 
 In each round, both concurrent checks produced one success, 19 expected rejections, and zero unexpected errors. The script exits with status `1` if any round fails.
 
+## Interactive load test demo
+
+From the repository root, run:
+
+```sh
+python3 M3/demo_window.py
+```
+
+The script opens a local browser window. Click **Run load test** to run the existing TCP load test. The page shows both nights' availability, booking and cancellation counts, the live test output, and the final result. If the browser does not open automatically, use the local URL printed in the terminal. Press Ctrl+C in that terminal to stop the demo.
+
 ## Concept map
 
 | Concept | Where | Why it is needed here |
