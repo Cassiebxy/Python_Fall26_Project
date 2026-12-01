@@ -28,6 +28,7 @@ article{background:#fffef9;border:1px solid #dddcd0;border-radius:20px;padding:2
 .counts{grid-template-columns:repeat(3,1fr);font-size:.84rem}
 strong{display:block;font-size:2rem;line-height:1.15}
 pre{background:#162e2b;color:#f2f8ef;border-radius:12px;padding:14px;height:305px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font:16px/1.5 ui-monospace,monospace}
+#detail{font-size:1.15rem;font-weight:700;margin-top:16px}
 #status{font-weight:700;margin:16px 0;min-height:1.4em}.fail{color:#a13427}
 small{font-size:.85rem}
 @media(max-width:850px){.grid{grid-template-columns:1fr}}
@@ -44,16 +45,17 @@ small{font-size:.85rem}
 </div>
 <h3>Concurrent booking</h3><div id="booking" class="counts"></div>
 <h3>Concurrent cancellation</h3><div id="cancellation" class="counts"></div>
-<p id="status" role="status">Ready to run</p>
+<p id="detail"></p><p id="status" role="status">Ready to run</p>
+<button id="next" hidden>Next</button>
 </article>
-<article><h2>Live test output</h2><pre id="log" tabindex="0">$ python -B -u load_test.py</pre></article>
+<article><h2>Test output for this step</h2><pre id="log" tabindex="0">$ python -B -u load_test.py</pre></article>
 </div>
 </main>
 <script>
 const byId = id => document.getElementById(id);
 const run = byId('run'), log = byId('log'), status = byId('status');
 const command = '$ python -B -u load_test.py';
-const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+const next = byId('next'), detail = byId('detail');
 function counts(id, values = ['—', '—', '—']) {
   const labels = ['Succeeded', 'Expected rejections', 'Unexpected errors'];
   byId(id).replaceChildren(...labels.map((label, index) => {
@@ -69,53 +71,76 @@ function availability(first, second) {
   byId('second').textContent = second;
 }
 resetCounts();
+let steps = [], index = 0;
+
+function showStep() {
+  const step = steps[index];
+  byId('round').textContent = step.round;
+  detail.textContent = step.detail;
+  status.textContent = step.title;
+  status.className = step.failed ? 'fail' : '';
+  availability(...step.spots);
+  resetCounts();
+  if (step.counts) counts(step.counts[1], step.counts.slice(2));
+  log.textContent = command + '\\n' + step.lines.join('\\n');
+  log.scrollTop = 0;
+  const following = steps[index + 1];
+  next.hidden = !following;
+  if (following) next.textContent = 'Next · ' + following.label;
+}
+
+next.onclick = () => {
+  index += 1;
+  showStep();
+  (next.hidden ? run : next).focus();
+};
+
 run.onclick = async () => {
   run.disabled = true;
-  status.className = '';
+  next.hidden = true;
   status.textContent = 'Running…';
+  status.className = '';
+  detail.textContent = '';
   byId('round').textContent = 'Round —';
   log.textContent = command;
   resetCounts();
   availability('—', '—');
-  let phase = '', summary = '', exitCode = null, failure = '';
-  async function show(line) {
-    if (line.startsWith('@exit ')) { exitCode = Number(line.slice(6)); return; }
-    log.textContent += '\\n' + line;
-    log.scrollTop = log.scrollHeight;
-    if (line.startsWith('Round ')) {
-      byId('round').textContent = line;
-      resetCounts();
-      phase = 'fresh';
-    }
-    const result = line.match(/Concurrent (booking|cancellation): success=(\\d+), expected rejection=(\\d+), unexpected error=(\\d+)/);
-    if (result) {
-      phase = result[1];
-      counts(phase, result.slice(2));
-    }
-    const dog = line.match(/dog: remaining=\\{'2026-12-01': (\\d+), '2026-12-02': (\\d+)\\}/);
-    if (dog && phase) {
-      availability(dog[1], dog[2]);
-      phase = '';
-      await pause(850);
-    }
-    if (line.startsWith('Summary:')) summary = line.slice(9);
-    if (line.trim().startsWith('FAIL:')) failure = line.trim().slice(6);
-  }
   try {
     const response = await fetch('/run', {method:'POST'});
     if (!response.ok) throw Error(await response.text());
-    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
-    let pending = '';
-    while (true) {
-      const {value, done} = await reader.read();
-      if (done) break;
-      const lines = (pending + value).split('\\n');
-      pending = lines.pop();
-      for (const line of lines) await show(line);
+    const lines = (await response.text()).trimEnd().split('\\n');
+    const exit = lines.pop();
+    const start = lines.indexOf('Round 1/3');
+    const end = lines.findIndex(line => line.startsWith('Round 2/'));
+    const first = start < 0 ? [] : lines.slice(start, end < 0 ? undefined : end);
+    const sections = ['Concurrent booking:', 'Concurrent cancellation:',
+      'Multi-night all-or-nothing booking', 'Restart with the same save'];
+    const positions = sections.map(label => first.findIndex(line => line.trimStart().startsWith(label)));
+    const nights = line => line.match(/dog: remaining=\\{'2026-12-01': (\\d+), '2026-12-02': (\\d+)\\}/)?.slice(1);
+    steps = [];
+    const labels = ['Booking', 'Cancellation', 'Two-night conflict'];
+    for (let i = 0; i < labels.length; i++) {
+      if (positions[i] < 0) break;
+      const evidence = first.slice(i === 0 ? 0 : positions[i],
+        positions[i + 1] < 0 ? undefined : positions[i + 1]);
+      const values = evidence.map(nights).filter(Boolean);
+      if (values.length < (i === 2 ? 2 : 1)) break;
+      const spots = values[values.length - 1];
+      const before = i === 1 ? steps[0].spots : values[0];
+      const tally = evidence.join(' ').match(/Concurrent (booking|cancellation): success=(\\d+), expected rejection=(\\d+), unexpected error=(\\d+)/);
+      steps.push({label:labels[i], title:labels[i], round:'Round 1/3', spots, counts:tally,
+        detail:(i === 2 ? 'New scenario. Second night is full. ' : '') +
+          'Spots before: ' + before.join(' / ') + ' → after: ' + spots.join(' / '),
+        lines:evidence});
     }
-    if (pending) await show(pending);
-    if (exitCode !== 0 || !summary) throw Error(failure || summary || 'Test ended without a result.');
-    status.textContent = 'PASS · ' + summary;
+    const summary = lines.find(line => line.startsWith('Summary:'));
+    const results = lines.filter(line => /^(Round |Summary:|\\s+PASS$|\\s+FAIL:)/.test(line));
+    const failed = exit !== '@exit 0' || !summary;
+    steps.push({label:'Summary', title:(failed ? 'FAIL' : 'PASS') + (summary ? ' · ' + summary.slice(9) : ''),
+      round:'All rounds', spots:['—','—'], failed, detail:'Results from this run.',
+      lines:failed ? lines : results});
+    index = 0;
+    showStep();
   } catch (error) {
     status.className = 'fail';
     status.textContent = 'FAIL · ' + error.message;

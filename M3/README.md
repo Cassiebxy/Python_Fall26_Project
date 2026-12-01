@@ -99,7 +99,7 @@ From the repository root, run:
 python3 M3/demo_window.py
 ```
 
-The script opens a local browser window. Click **Run load test** to run the existing TCP load test. The page shows both nights' availability, booking and cancellation counts, the live test output, and the final result. If the browser does not open automatically, use the local URL printed in the terminal. Press Ctrl+C in that terminal to stop the demo.
+The script opens a local browser window. Click **Run load test** to run the existing TCP load test. The page shows both nights' availability, booking and cancellation counts, and the original test output. Click **Next** to advance through booking, cancellation, the two-night conflict, and the summary. If the browser does not open automatically, use the local URL printed in the terminal. Press Ctrl+C in that terminal to stop the demo.
 
 ## Concept map
 
