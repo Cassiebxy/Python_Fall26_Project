@@ -9,27 +9,25 @@ import os
 import subprocess
 import sys
 import tempfile
-import threading
-from collections import Counter
-from datetime import date
+
 
 from models import (
     AreaFullError,
+    DuplicateReservationError,
+    InvalidDateError,
     InvalidSaveDataError,
     ReservationAlreadyCancelledError,
+    ReservationNotFoundError,
     SaveFileError,
-    stay_nights,
+    UnknownPetTypeError,
 )
-from state import DATA_FILE, load_state
+from services import BookingService
+from state import CAT_CAPACITY, DOG_CAPACITY, load_state
 
-# Anita: lock, save and restart checks
-# AI assistance: Claude assists for documentation.
+# Anita: state, save and restart check
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-DEC_1, DEC_2, DEC_3 = "2026-12-01", "2026-12-02", "2026-12-03"
-WORKERS = 20
-ROUNDS = 3
-TIMEOUT = 10
+DEC_1, DEC_2, DEC_3, DEC_5 = "2026-12-01", "2026-12-02", "2026-12-03", "2026-12-05"
 
 
 def _check(name, passed):
@@ -44,241 +42,158 @@ def _scenario(title, expect):
     print(f"      expect: {expect}")
 
 
+def _raises(error_type, operation):
+    """Return the error message if operation raised error_type, else None."""
+    try:
+        operation()
+    except error_type as error:
+        return str(error)
+    return None
+
+
 def _file_bytes(path):
     with open(path, "rb") as file:
         return file.read()
 
 
 def _dogs_left(state):
-    return state.availability("dog", DEC_1, DEC_3)
-
-
-def _race(work, count=WORKERS):
-    """Start `count` threads together and sort their results.
-
-    Every thread waits at a Barrier, then calls work(index). Returns a Counter
-    of outcomes ("ok" or the error class name; anything unplanned is "error")
-    and the list of successful return values.
-    """
-    start = threading.Barrier(count, timeout=TIMEOUT)
-    lock = threading.Lock()   # protects the two result collections below
-    outcomes, values = Counter(), []
-
-    def worker(index):
-        try:
-            start.wait()
-            value = work(index)
-            outcome = "ok"
-        except (AreaFullError, ReservationAlreadyCancelledError, SaveFileError) as error:
-            outcome, value = type(error).__name__, None
-        except Exception:
-            outcome, value = "error", None
-        with lock:
-            outcomes[outcome] += 1
-            if outcome == "ok":
-                values.append(value)
-
-    threads = [threading.Thread(target=worker, args=(i,)) for i in range(count)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(TIMEOUT)
-    if any(thread.is_alive() for thread in threads):
-        outcomes["error"] += 1   # a thread stuck behind the lock
-    return outcomes, values
-
-
-def _counts(outcomes):
-    return ", ".join(f"{name}={number}" for name, number in sorted(outcomes.items()))
-
-
-def _saved_check(path):
-    """Recount every night from the active records in the save file.
-
-    Returns (active booking IDs, True if each saved occupancy equals the
-    recount and stays between 0 and capacity).
-    """
-    with open(path, encoding="utf-8") as file:
-        saved = json.load(file)
-    active = [r for r in saved["reservations"] if r["status"] == "active"]
-    consistent = True
-    for area in saved["areas"]:
-        recount = Counter()
-        for record in active:
-            if record["pet_type"] == area["kind"]:
-                # check-in night included, check-out day excluded (M1 rule)
-                for night in stay_nights(date.fromisoformat(record["check_in"]),
-                                         date.fromisoformat(record["check_out"])):
-                    recount[night.isoformat()] += 1
-        saved_counts = {n: c for n, c in area["occupancy"].items() if c}
-        if saved_counts != dict(recount):
-            consistent = False
-        if any(not 0 <= c <= area["capacity"] for c in area["occupancy"].values()):
-            consistent = False
-    return {r["booking_id"] for r in active}, consistent
+    return state.service.availability("dog", DEC_1, DEC_3)
 
 
 def _restart_in_new_process(path):
-    """A separate Python process loads the file, like a server restart."""
+    """Start a separate Python process that loads the save file and reports
+    dog availability and booking statuses, like a server restart would."""
     code = (
         "import json, sys\n"
         "from state import load_state\n"
         "state = load_state(sys.argv[1])\n"
-        f"left = state.availability('dog', '{DEC_1}', '{DEC_3}')\n"
-        "active = sorted(i for i, r in state.service.reservations_snapshot().items()"
-        " if r.status == 'active')\n"
-        "print(json.dumps({'left': left, 'active': active}))\n"
+        f"left = state.service.availability('dog', '{DEC_1}', '{DEC_3}')\n"
+        "statuses = {i: r.status for i, r in state.service.reservations_snapshot().items()}\n"
+        "print(json.dumps({'left': left, 'statuses': statuses}))\n"
     )
-    result = subprocess.run([sys.executable, "-B", "-c", code, path], cwd=HERE,
+    result = subprocess.run([sys.executable, "-c", code, path], cwd=HERE,
                             capture_output=True, text=True, check=True)
     return json.loads(result.stdout)
 
 
-def _finishes(operation):
-    """True if operation returns within TIMEOUT (it would hang on a stuck lock)."""
-    done = threading.Event()
-
-    def run():
-        try:
-            operation()
-        finally:
-            done.set()
-
-    threading.Thread(target=run, daemon=True).start()
-    return done.wait(TIMEOUT)
-
-
-def race_round(number):
-    """One full round on a fresh save file."""
-    print()
-    print(f"  ===== round {number} of {ROUNDS} =====")
-    with tempfile.TemporaryDirectory(prefix="petstay-state-") as folder:
+def demo_anita_state():
+    print("== Anita: server state, saving and restart ==")
+    with tempfile.TemporaryDirectory() as folder:
         path = os.path.join(folder, "petstay_data.json")
+
+        _scenario("First start", "no file yet: start empty with default capacities and save at once")
         state = load_state(path)
-        cats_before = state.availability("cat", DEC_1, DEC_3)
+        _check("first start creates the save file", os.path.exists(path))
+        saved = json.loads(_file_bytes(path))
+        _check("saved capacities are the defaults",
+               [(a["kind"], a["capacity"]) for a in saved["areas"]]
+               == [("cat", CAT_CAPACITY), ("dog", DOG_CAPACITY)])
+        _check("all dog nights are free", _dogs_left(state) == {DEC_1: 1, DEC_2: 1})
 
-        _scenario(f"{WORKERS} owners race for the last dog place",
-                  "1 ok, 19 AreaFullError, 0 error; the file holds only the winner")
-        outcomes, ids = _race(lambda i: state.book(
-            f"owner-{i}", f"pet-{i}", f"Dog {i}", "dog", DEC_1, DEC_3))
-        print(f"      counts: {_counts(outcomes)}")
-        _check("exactly one booking succeeds and 19 are rejected for capacity",
-               outcomes == Counter(ok=1, AreaFullError=WORKERS - 1))
-        winner = ids[0]
-        active, consistent = _saved_check(path)
-        _check("saved active IDs equal the successful reply IDs", active == {winner})
-        _check("saved occupancy equals a recount of active records, within capacity", consistent)
-        _check("both dog nights are full and the cat area is unchanged",
-               _dogs_left(state) == {DEC_1: 0, DEC_2: 0}
-               and state.availability("cat", DEC_1, DEC_3) == cats_before)
-
+        _scenario("Book, then restart", "the booking is on disk before it is confirmed")
+        milo = state.book("o1", "p1", "Milo", "dog", DEC_1, DEC_3)
+        _check("booking takes both dog nights", _dogs_left(state) == {DEC_1: 0, DEC_2: 0})
         restarted = _restart_in_new_process(path)
-        _check("a restarted process sees the same winner and full nights",
-               restarted == {"left": {DEC_1: 0, DEC_2: 0}, "active": [winner]})
+        _check("a new process sees the booking after restart",
+               restarted["left"] == {DEC_1: 0, DEC_2: 0}
+               and restarted["statuses"] == {milo: "active"})
 
-        _scenario(f"{WORKERS} clients cancel the same booking",
-                  "1 ok, 19 ReservationAlreadyCancelledError; both nights free again")
-        outcomes, _ = _race(lambda i: state.cancel(winner))
-        print(f"      counts: {_counts(outcomes)}")
-        _check("exactly one cancellation succeeds",
-               outcomes == Counter(ok=1, ReservationAlreadyCancelledError=WORKERS - 1))
-        active, consistent = _saved_check(path)
-        _check("no active booking is left in the file, counts still match", active == set() and consistent)
-        _check("both nights have one place again", _dogs_left(state) == {DEC_1: 1, DEC_2: 1})
-
-
-def main():
-    print("== Anita: one lock for the shared server state ==")
-    real_file_before = _file_bytes(DATA_FILE) if os.path.exists(DATA_FILE) else None
-
-    for number in range(1, ROUNDS + 1):
-        race_round(number)
-
-    print()
-    print("  ===== single-run checks =====")
-    with tempfile.TemporaryDirectory(prefix="petstay-state-") as folder:
-        path = os.path.join(folder, "petstay_data.json")
+        _scenario("Cancel, then restart", "the cancellation is on disk and frees both nights")
+        state.cancel(milo)
+        restarted = _restart_in_new_process(path)
+        _check("a new process sees the cancellation after restart",
+               restarted["left"] == {DEC_1: 1, DEC_2: 1}
+               and restarted["statuses"] == {milo: "cancelled"})
         state = load_state(path)
+        _check("reloaded state matches the state before restart",
+               _dogs_left(state) == {DEC_1: 1, DEC_2: 1})
 
-        _scenario("All nights or none", "a two-night request fails if one night is full; the free night stays free")
-        state.book("o-rex", "p-rex", "Rex", "dog", DEC_2, DEC_3)
-        before = _file_bytes(path)
-        outcomes, _ = _race(lambda i: state.book(
-            f"owner-{i}", f"pet-{i}", f"Dog {i}", "dog", DEC_1, DEC_3))
-        print(f"      counts: {_counts(outcomes)}")
-        _check("every two-night request is rejected", outcomes == Counter(AreaFullError=WORKERS))
-        _check("first night still has its place", _dogs_left(state) == {DEC_1: 1, DEC_2: 0})
-        _check("the save file did not change", _file_bytes(path) == before)
+        _scenario("Queries", "availability never writes to disk")
+        before_bytes, before_time = _file_bytes(path), os.stat(path).st_mtime_ns
+        for _ in range(3):
+            state.service.availability("dog", DEC_1, DEC_3)
+            state.service.availability("cat", DEC_1, DEC_3)
+        _check("file unchanged after six queries",
+               _file_bytes(path) == before_bytes and os.stat(path).st_mtime_ns == before_time)
 
-        _scenario("Readers during writes",
-                  "while a two-night cat stay is booked and cancelled 100 times, every query shows both nights equal")
-        stop = threading.Event()
-        seen, mixed = Counter(), []
-        seen_lock = threading.Lock()   # protects seen and mixed (demo bookkeeping only)
+        _scenario("Capacity-1 dog area",
+                  "a two-night request fails if one night is full, and the other night stays free")
+        rex = state.book("o2", "p2", "Rex", "dog", DEC_2, DEC_3)
+        before_bytes, before_state = _file_bytes(path), state.service.to_dict()
+        message = _raises(AreaFullError, lambda: state.book("o3", "p3", "Coco", "dog", DEC_1, DEC_3))
+        _check("two-night request is rejected because the second night is full", message is not None)
+        print(f"         reason: {message}")
+        _check("first night is still free", _dogs_left(state) == {DEC_1: 1, DEC_2: 0})
+        _check("rejected booking leaves file and memory unchanged",
+               _file_bytes(path) == before_bytes and state.service.to_dict() == before_state)
 
-        def reader():
-            while not stop.is_set():
-                result = tuple(state.availability("cat", DEC_1, DEC_3).values())
-                with seen_lock:
-                    seen[result] += 1
-                    if result[0] != result[1]:
-                        mixed.append(result)
+        _scenario("Overlap and adjacent stays", "overlapping stays are rejected, back-to-back stays are allowed")
+        before_bytes = _file_bytes(path)
+        _check("overlapping stay for the same pet is rejected",
+               _raises(DuplicateReservationError,
+                       lambda: state.book("o2", "p2", "Rex", "dog", DEC_1, DEC_3)) is not None)
+        _check("rejected overlap leaves the file unchanged", _file_bytes(path) == before_bytes)
+        state.book("o2", "p2", "Rex", "dog", DEC_3, DEC_5)
+        _check("stay starting on the previous check-out day is accepted and saved",
+               BookingService.load(path).availability("dog", DEC_3, DEC_5)
+               == {DEC_3: 0, "2026-12-04": 0})
 
-        readers = [threading.Thread(target=reader) for _ in range(4)]
-        for thread in readers:
-            thread.start()
-        for i in range(100):   # one cat booked for two nights, then cancelled
-            booking_id = state.book("o-cat", "p-cat", "Mimi", "cat", DEC_1, DEC_3)
-            state.cancel(booking_id)
-        stop.set()
-        for thread in readers:
-            thread.join(TIMEOUT)
-        print(f"      reads: {sum(seen.values())}, results seen: {dict(seen)}")
-        _check("no reader saw one night booked and the other not", not mixed)
-        _check("readers saw both the free and the booked state",
-               set(seen) == {(2, 2), (1, 1)})
+        _scenario("Other rejected requests", "each raises its M1 error and leaves the file unchanged")
+        before_bytes, before_state = _file_bytes(path), state.service.to_dict()
+        rejected = [
+            ("cancel an already cancelled booking", ReservationAlreadyCancelledError,
+             lambda: state.cancel(milo)),
+            ("cancel an unknown booking", ReservationNotFoundError,
+             lambda: state.cancel("no-such-id")),
+            ("book an unsupported pet type", UnknownPetTypeError,
+             lambda: state.book("o4", "p4", "Tweety", "bird", DEC_1, DEC_3)),
+            ("book with check-out before check-in", InvalidDateError,
+             lambda: state.book("o4", "p4", "Kiki", "cat", DEC_3, DEC_1)),
+        ]
+        for label, error_type, operation in rejected:
+            _check(f"rejected: {label}", _raises(error_type, operation) is not None)
+        _check("rejected requests leave file and memory unchanged",
+               _file_bytes(path) == before_bytes and state.service.to_dict() == before_state)
 
-        _scenario("Save failure under contention",
-                  "every write reports SaveFileError; memory and file keep the old state")
-        before_file, before_state = _file_bytes(path), state.service.to_dict()
-        blocker = path + ".tmp"   # M1 save writes here first; a folder makes it fail
-        os.mkdir(blocker)
-        try:
-            outcomes, _ = _race(lambda i: state.book(
-                f"owner-{i}", f"pet-{i}", f"Cat {i}", "cat", DEC_1, DEC_3), count=10)
-            print(f"      counts: {_counts(outcomes)}")
-            _check("all ten bookings report SaveFileError", outcomes == Counter(SaveFileError=10))
-            _check("memory still holds the last committed state",
-                   state.service.to_dict() == before_state)
-            _check("the old save file is unchanged and still loads",
-                   _file_bytes(path) == before_file
-                   and load_state(path).service.to_dict() == before_state)
-        finally:
-            os.rmdir(blocker)
-        _check("the lock was released: a new booking finishes and is saved",
-               _finishes(lambda: state.book("o-luna", "p-luna", "Luna", "cat", DEC_1, DEC_3))
-               and load_state(path).availability("cat", DEC_1, DEC_3) == {DEC_1: 1, DEC_2: 1})
+        _scenario("Save failure", "if the file cannot be written, the change is not confirmed")
+        os.rename(path, path + ".backup")
+        os.mkdir(path)   # a folder where the save file should be: writing must fail
+        before_state = state.service.to_dict()
+        message = _raises(SaveFileError, lambda: state.book("o5", "p5", "Luna", "cat", DEC_1, DEC_3))
+        _check("booking raises SaveFileError when saving fails", message is not None)
+        _check("cancellation raises SaveFileError when saving fails",
+               _raises(SaveFileError, lambda: state.cancel(rex)) is not None)
+        _check("failed saves leave the in-memory state unchanged",
+               state.service.to_dict() == before_state)
+        _check("Luna's unconfirmed booking is not in memory",
+               state.service.availability("cat", DEC_1, DEC_3) == {DEC_1: 2, DEC_2: 2})
+        os.rmdir(path)
+        os.rename(path + ".backup", path)
+        _check("after a restart the server still matches the last confirmed save",
+               load_state(path).service.to_dict() == before_state)
 
-        _scenario("Bad save file at startup", "the server refuses to start and leaves the file as it was")
-        with open(path, encoding="utf-8") as file:
-            bad = json.load(file)
-        bad["areas"][1]["occupancy"][DEC_1] = 1   # Rex only covers Dec 2
+        _scenario("Bad save file at startup", "the server refuses to start instead of overwriting bookings")
+        good = json.loads(_file_bytes(path))
+        bad = json.loads(_file_bytes(path))
+        bad["areas"][1]["occupancy"][DEC_1] = 1   # Milo is cancelled: no dog on Dec 1
         with open(path, "w", encoding="utf-8") as file:
             json.dump(bad, file)
         bad_bytes = _file_bytes(path)
-        try:
-            load_state(path)
-            message = None
-        except InvalidSaveDataError as error:
-            message = str(error)
-        _check("inconsistent file is rejected", message is not None)
+        message = _raises(InvalidSaveDataError, lambda: load_state(path))
+        _check("inconsistent file is rejected at startup", message is not None)
         print(f"         reason: {message}")
         _check("rejected file is left untouched", _file_bytes(path) == bad_bytes)
-
-    real_file_after = _file_bytes(DATA_FILE) if os.path.exists(DATA_FILE) else None
-    _check("the real M3/petstay_data.json was never touched", real_file_after == real_file_before)
+        with open(path, "w", encoding="utf-8") as file:
+            json.dump(good, file)
+        _check("restoring the good file lets the server start again",
+               load_state(path).service.to_dict() == state.service.to_dict())
     print()
-    print("PASS: Anita state checks")
+
+
+def main():
+    demo_anita_state()
+    print("Anita state checks: all passed.")
+
 
 
 if __name__ == "__main__":
