@@ -48,7 +48,7 @@ small{font-size:.85rem}
 <p id="detail"></p><p id="status" role="status">Ready to run</p>
 <button id="next" hidden>Next</button>
 </article>
-<article><h2>Test output for this step</h2><pre id="log" tabindex="0">$ python -B -u load_test.py</pre></article>
+<article><h2>Load test terminal</h2><pre id="log" tabindex="0">$ python -B -u load_test.py</pre></article>
 </div>
 </main>
 <script>
@@ -73,7 +73,7 @@ function availability(first, second) {
 resetCounts();
 let steps = [], index = 0;
 
-function showStep() {
+async function showStep() {
   const step = steps[index];
   byId('round').textContent = step.round;
   detail.textContent = step.detail;
@@ -82,16 +82,23 @@ function showStep() {
   availability(...step.spots);
   resetCounts();
   if (step.counts) counts(step.counts[1], step.counts.slice(2));
-  log.textContent = command + '\\n' + step.lines.join('\\n');
-  log.scrollTop = 0;
+  next.disabled = true;
+  run.disabled = true;
+  for (const line of step.lines) {
+    log.textContent += '\\n' + line;
+    log.scrollTop = log.scrollHeight;
+    await new Promise(resolve => setTimeout(resolve, 65));
+  }
+  next.disabled = false;
+  run.disabled = false;
   const following = steps[index + 1];
   next.hidden = !following;
   if (following) next.textContent = 'Next · ' + following.label;
 }
 
-next.onclick = () => {
+next.onclick = async () => {
   index += 1;
-  showStep();
+  await showStep();
   (next.hidden ? run : next).focus();
 };
 
@@ -134,13 +141,12 @@ run.onclick = async () => {
         lines:evidence});
     }
     const summary = lines.find(line => line.startsWith('Summary:'));
-    const results = lines.filter(line => /^(Round |Summary:|\\s+PASS$|\\s+FAIL:)/.test(line));
     const failed = exit !== '@exit 0' || !summary;
     steps.push({label:'Summary', title:(failed ? 'FAIL' : 'PASS') + (summary ? ' · ' + summary.slice(9) : ''),
       round:'All rounds', spots:['—','—'], failed, detail:'Results from this run.',
-      lines:failed ? lines : results});
+      lines:lines.slice(steps.reduce((total, step) => total + step.lines.length, 0))});
     index = 0;
-    showStep();
+    await showStep();
   } catch (error) {
     status.className = 'fail';
     status.textContent = 'FAIL · ' + error.message;
